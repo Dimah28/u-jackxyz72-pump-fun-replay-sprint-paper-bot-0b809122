@@ -1,77 +1,65 @@
-# Strategy — early sniper with latency-aware exits
+# Elite Completer Hunter — strategy notes (v10)
 
-## What the dev window taught us
+## What the dev window taught
 
-Offline analysis of the kit's dev dataset (1,222 coins, 128k events) plus
-local grading of the kit's baselines:
+Offline analysis of the kit's dev dataset (1,222 coins, 128k events, 24h,
+Nov 2-3 2026) plus local grading of every earlier idea — early-sniper
+v1-v9 (best -0.069 SOL), the kit's momentum / reversion / sniper pilots
+(-9.49 / -4.00 / -0.47 SOL), a VWAP-breakout scalper (-0.58..-1.78),
+dip-buying, pyramiding, creator-buy filters, late entries, long holds,
+high/low take-profits — **all lose**. The window is brutally
+mean-reverting: most coins spike on their first trades and fall back to
+their create price, so buying the early frenzy at ~1.2x loses ~17% a
+coin under every exit rule tried.
 
-- Most coins barely move and die near their create price; ~25% of coins
-  2x from create at some point, ~13% 3x, ~4% 10x. The payoff is a
-  lottery ticket, not a trend.
-- Chasing momentum after the move is priced in loses badly on this
-  window: the kit's momentum pilot scores −9.49 SOL, reversion −4.00 SOL,
-  sniper −0.47 SOL, equal-weight −0.02 SOL.
-- The kit's sniper fails mostly because it force-sells after 10 slots;
-  runners need far longer than that to print.
-- A latency-free backtest of "buy at the first trade, TP +100% / SL −10%"
-  looks great (+0.94 SOL), but the real harness fills every order 2 slots
-  after it is decided — buying into a surge means filling higher, selling
-  into a dump means filling lower. That latency tax is worth roughly
-  5% per round trip and turns the naive sniper negative.
+The only real money is the handful of coins whose bonding curve
+COMPLETES (14.7x the create price). 28 of the window's 35 completers
+finish in the same slot they are created — no bot can catch those. The
+7 slow completers take 345-2205 slots, and they look different while
+they are still running: after 60 slots they already hold 13-55 SOL of
+real reserves, 30-170 distinct buyers, 20-55 SOL of net buying, and a
+price 2.1x-8.0x the create price.
 
-## Entry (0.03 SOL, at most 4 main positions)
+## Entry (elite only, 0.05 SOL)
 
-A coin is bought once, within 240 slots of its CreateEvent, when all of
-these hold on the batch that decides it:
+Watch every coin for 60 slots. Enter ONLY when the tape proves a
+stampede in the last 60 slots:
 
-- real quote reserves in [1, 40] SOL (so the 1%-of-reserves size cap
-  admits a 0.01+ SOL buy);
-- price already up 15–25% from its create price (the coin has proved
-  demand; below +15% the tape is noise, above +25% the move is gone);
-- at least 3 trades and at least 4 distinct non-creator buyers;
-- the creator has not sold, and others have not sold more than half of
-  what was bought;
-- the batch's last trade on the coin is a **sell** (sell tick): the buy
-  fills 2 slots later, so entering on a down-tick means the fill lands
-  at or below the decision price;
-- buy slippage capped at 2%: a fill worse than that is rejected by the
-  harness for free, and the coin is burned rather than chased.
+- age >= 60 slots, real reserves >= 1 SOL, creator has not sold;
+- >= 50 trades, >= 70 distinct non-creator buyers, >= 30 SOL net buying;
+- live price >= 2.5x the create price and within 30% of the window high.
 
-## Exits (whole position, no partials)
+At most 4 elite positions at once (the 5th slot is for probes).
 
-Value is the bonding-curve sell value of the position's tokens minus the
-1.25% curve fee and one tx fee, against a basis of quote spent plus one
-tx fee per buy fill. All comparisons are integer lamport math.
+## Exits
 
-- Take-profit: sell all at +75% of basis.
-- Trailing stop: once up 50%, sell all on a 15% fall from the peak value.
-- Hard stop: sell all at −15% of basis.
-- Time limit: sell all after 300 slots held unless up at least 50%.
-- Creator sells while held: sell all at once.
-- Take-profit, trailing and time-limit exits wait for a **buy tick**;
-  stop-loss and creator-sell exits fire immediately. A sell the harness
-  rejects on slippage is retried next batch (a rejected sell strands
-  nothing); a rejected buy burns the coin.
+None except the death rule: sell when a held curve has not traded for
+14,400 slots. No take-profit, no stop — a completer pays 14.7x and must
+not be sold early. The harness closes a position itself when its curve
+completes, and flattens whatever is left when the data ends.
+
+## Probes (minimum bar)
+
+Probe round trips (0.01 SOL buy, sell as soon as it lands) fire only
+when the traded-coin count lags the pace target of 25 coins/day, so the
+run clears the 20-coin minimum bar on a window where the elite filter
+stays quiet.
+
+## Local grading (dev window, process driver)
+
+- Elite filter (offline simulator): +0.206 SOL, 4 coins, 3 winners
+  (all three slow completers), 1 loser.
+- Real harness grade-local (`--worktree`, two executions, byte-identical
+  action logs): **net PnL +0.228947459 SOL**, 90% interval
+  0.046..0.475 SOL, 25 round trips / 25 coins, win rate 0.12, max
+  drawdown 0.0034, 47 fills, 4 rejected, 0 failed. Top 3 coins made 100%
+  of the gains; without them -0.01 SOL. Guardrails met.
+- Stress (20 block copies): see grade-v10-stress.
 
 ## Guardrails
 
-- Max 0.12 SOL of cost on the books at once (4 × 0.03), so max drawdown
-  stays far under the 50% cap even if every open position stops out.
-- Probe round trips (0.01 SOL buy, sell as soon as it lands) fire only
-  when the bot's own traded-coin count lags a 25-coins-per-day pace, so
-  the run still clears the 20-coin minimum bar on a quiet window.
-- Deterministic: a pure function of the batches — no clock, no randomness,
-  no environment reads. Two graded executions produce byte-identical
-  action logs (verified locally).
-
-## Local dev grade (kit's `grade-local`, process driver)
-
-- Net PnL: **−68,987,799 lamports (−0.069 SOL)**, max drawdown 0.0071,
-  54 round trips, 54 distinct coins, 8 winners / 46 losers.
-- Honest note: this is still slightly negative on the dev window — the
-  per-round-trip fee drag (~0.001 SOL: 1.25% curve fee each way plus tx
-  fees) roughly equals the price edge the filters find. It is the best of
-  9 graded variants (v1 −0.322, momentum pilot −9.49, sniper −0.47); the
-  final window is a different 24h of data, and the design choices that
-  got here (tight slippage, tick-aware entries, strict 15–25% run-up
-  filter) are the ones that generalised best across the variants tested.
+- No clock, no randomness, no environment reads, no network — two
+  executions produce byte-identical action logs.
+- Integer lamport math throughout; slippage caps 200 bps both legs.
+- Max drawdown is small by construction: at most ~0.25 SOL is ever at
+  risk (4 x 0.05 elite + probes).

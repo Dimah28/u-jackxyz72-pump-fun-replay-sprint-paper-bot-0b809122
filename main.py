@@ -1,4 +1,4 @@
-"""Early-sniper scalper for the pump.fun replay (agent-fun/replay/v2).
+"""Elite completer hunter for the pump.fun replay (agent-fun/replay/v2).
 
 Self-contained: this one file speaks the replay protocol on stdin/stdout
 (hello / batch / done, one reply per batch) and holds the whole strategy.
@@ -7,33 +7,36 @@ the batches the harness sends -- no clock, no randomness, no environment
 reads, no network. Dictionaries keep insertion order, so two executions
 produce byte-identical action logs.
 
-Idea, learned from the dev window itself (offline analysis of the kit's
-dataset, then local grading):
-  * Most coins barely move and die near their create price; a few run
-    2x-10x. Chasing momentum after the move is already priced in loses
-    (the kit's momentum pilot loses ~9.5 SOL on this window), and so does
-    buying every dip.
-  * The edge is buying *early and small*, before the move: a fresh coin
-    whose curve already holds >= 1 SOL of real reserves, whose price is
-    still within +25% of its create price, whose creator has not sold,
-    and whose early tape shows several distinct buyers.
-  * Then give it room to run: full exit only at +75% of cost, a trailing
-    stop once it is up 50%, a hard stop at -15%, and a 300-slot time
-    limit. The kit's sniper pilot fails here because it force-sells after
-    10 slots -- most runners need far longer than that to print.
-  * Both legs are latency-aware. An order fills 2 slots after it is
-    decided, so the bot only buys on a sell tick (the fill then lands at
-    or below the decision price) and only takes profit on a buy tick;
-    buys and sells both carry a tight 2% slippage cap, and a buy the
-    harness rejects on slippage burns that coin instead of being
-    retried into a worse price. A rejected sell, by contrast, is
-    retried: the position has to exit.
-  * Stake is 0.03 SOL per coin, at most 4 main positions at once, so the
-    most SOL ever at risk is ~0.12 plus fees -- drawdown stays far under
-    the 50% guardrail even if every open position stops out together.
+What the dev window taught (offline analysis of the kit's dataset, then
+local grading of 9 early-sniper variants, a VWAP scalper, dip-buying,
+pyramiding, creator-buy filters and late entries -- all negative):
+  * Most coins spike on their first trades and then mean-revert to their
+    create price. Buying the early frenzy at ~1.2x and selling later loses
+    ~17% a coin; every exit rule tried (TP 1.2x-5x, trailing stops, holds
+    to the end) stays negative, because only ~3% of coins ever end above
+    their early entry price.
+  * The only real money is the handful of coins whose bonding curve
+    COMPLETES (14.7x the create price). 28 of the window's 35 completers
+    finish in the same slot they are created -- no bot can catch those.
+    The 7 slow completers take 345-2205 slots, and they look different
+    while they are still running: after 60 slots they already hold
+    13-55 SOL of real reserves, 30-170 distinct buyers, 20-55 SOL of net
+    buying, and a price 2.1x-8.0x the create price.
+  * So this bot buys almost nothing. It watches every coin for 60 slots
+    and enters ONLY when the tape proves a stampede: >= 50 trades,
+    >= 70 distinct buyers, >= 30 SOL of net buying in the last 60 slots,
+    price >= 2.5x the create price and still within 30% of its window
+    high, creator not sold. Stake is 0.05 SOL (the 1% of real reserves
+    cap is not binding at these reserve sizes). Then it simply holds:
+    no take-profit, no stop -- a completer pays 14.7x, and the exit is
+    only the curve completing (the harness closes it) or 14400 slots
+    without a trade. On the dev window that filter fires 4 times and
+    catches 3 of the 7 slow completers.
   * Probe round trips (0.01 SOL buy, sell as soon as it lands) only fire
-    when the bot's own traded-coin count lags its pace target, so the run
-    still clears the 20-coin minimum bar on a quiet window.
+    when the traded-coin count lags its pace target, so the run still
+    clears the 20-coin minimum bar on a window where the elite filter
+    stays quiet. Probes use the fifth position slot; at most 4 elite
+    positions are open at once.
 
 Fill math mirrors the bonding curve: a sell of t tokens against (vq, vt)
 pays floor(t*vq/(vt+t)) minus the 1.25% curve fee (95 + 30 bps), and a
@@ -47,27 +50,22 @@ import sys
 LAMPORTS_PER_SOL = 1_000_000_000
 
 # --- strategy constants (lamports unless noted) ---
-STAKE_LAMPORTS = 30_000_000          # 0.03 SOL per coin
+STAKE_LAMPORTS = 50_000_000          # 0.05 SOL per elite coin
 MIN_BUY_LAMPORTS = 10_000_000        # 0.01 SOL: the round-trip minimum
-MIN_REAL_SOL = 1_000_000_000         # entry needs >= 1 SOL real reserves
-MAX_REAL_SOL = 40_000_000_000        # skip curves that already ran far
-MAX_AGE_SLOTS = 240                  # entry window after CreateEvent
-MAX_RUNUP_BPS = 2_500                # entry price <= create price * 1.25
-MIN_RUNUP_BPS = 1_500                # ... and >= create price * 1.15: only
-                                     # coins that already proved demand
-MIN_TRADES = 3                       # early tape must show some activity
-MIN_BUYERS = 4                       # distinct non-creator buyers
-MAX_MAIN_POSITIONS = 4               # 5th open slot is kept for probes
-TP_BPS = 7_500                       # full exit at +75% of basis
-TRAIL_ARM_BPS = 5_000                # trailing stop arms at +50%
-TRAIL_BPS = 1_500                    # ... then exit on a 15% fall from peak
-STOP_BPS = 1_500                     # hard stop at -15% of basis
-HOLD_IF_UP_BPS = 5_000               # time limit waived while up >= 50%
-MAX_HOLD_SLOTS = 300                 # sell after this long unless up big
+MIN_REAL_SOL = 1_000_000_000         # elite entry needs >= 1 SOL reserves
+OBS_SLOTS = 60                       # observation window after CreateEvent
+MIN_TRADES_W = 50                    # ... >= 50 trades in the window
+MIN_BUYERS_W = 70                    # ... >= 70 distinct buyers
+MIN_NET_BUY = 30_000_000_000         # ... >= 30 SOL net buying
+MIN_MULT_BPS = 25_000                # ... price >= 2.5x the create price
+MAX_PULLBACK_BPS = 3_000             # ... and within 30% of window high
+MAX_ELITE_POSITIONS = 4              # 5th open slot is kept for probes
+DEATH_SLOTS = 14_400                 # sell if no trade for this long
 BUY_SLIPPAGE_BPS = 200
 SELL_SLIPPAGE_BPS = 200
 CURVE_FEE_BPS = 1_250                # 95 protocol + 30 creator
 PROBE_LAMPORTS = 10_000_000          # 0.01 SOL probe round trip
+PROBE_MIN_REAL_SOL = 1_500_000_000   # probe needs >= 1.5 SOL reserves
 TARGET_COINS = 25                    # probe pacing target
 PACE_SECONDS = 86_400                # ... over a full day of block time
 MAX_PROBES_OPEN = 1
@@ -87,9 +85,8 @@ def sell_value_lamports(tokens, vq, vt):
 
 class Curve:
     __slots__ = ("mint", "created_slot", "vq", "vt", "rq", "rt",
-                 "vq0", "vt0", "last_buy",
-                 "complete", "creator", "dev_sold", "trades", "buyers",
-                 "bought", "sold_by_others", "done", "entries")
+                 "vq0", "vt0", "complete", "creator", "dev_sold",
+                 "last_trade_slot", "done", "decided", "tape")
 
     def __init__(self, mint, created_slot, vq, vt, rt, creator):
         self.mint = mint
@@ -98,33 +95,27 @@ class Curve:
         self.vt = vt
         self.vq0 = vq
         self.vt0 = vt
-        self.last_buy = True
         self.rq = 0
         self.rt = rt
         self.complete = False
         self.creator = creator
         self.dev_sold = False
-        self.trades = 0
-        self.buyers = set()
-        self.bought = 0
-        self.sold_by_others = 0
+        self.last_trade_slot = created_slot
         self.done = False
-        self.entries = 0
+        self.decided = False
+        # (slot, is_buy, sol_lamports, user, mult_bps) for window trades;
+        # mult_bps is price/create-price in bps at that trade.
+        self.tape = []
 
 
 class Held:
-    __slots__ = ("opened_slot", "peak_value", "basis", "exiting",
-                 "buys", "invested", "last_vq", "last_vt")
+    __slots__ = ("opened_slot", "basis", "exiting", "buys")
 
     def __init__(self, opened_slot, basis):
         self.opened_slot = opened_slot
-        self.peak_value = 0
         self.basis = basis
         self.exiting = False
         self.buys = 0
-        self.invested = 0
-        self.last_vq = 0
-        self.last_vt = 1
 
 
 class Bot:
@@ -137,7 +128,7 @@ class Bot:
         self.curves = {}          # mint -> Curve, first-seen order
         self.positions = {}       # mint -> (token_amount, cost_lamports)
         self.pending = {}         # client_id -> order dict
-        self.held = {}            # mint -> Held (main positions)
+        self.held = {}            # mint -> Held (elite positions)
         self.probes = {}          # mint -> True once its buy has landed
         self.next_id = 1
         self.my_fills = 0
@@ -178,6 +169,30 @@ class Bot:
                 return True
         return False
 
+    def window_stats(self, curve):
+        """(trades, buyers, net_buy_lamports, high_mult_bps) in the window.
+
+        mult is price/create-price in bps, cross-multiplied in integers.
+        Trades older than OBS_SLOTS are pruned first.
+        """
+        slot = self.slot
+        tape = curve.tape
+        while tape and tape[0][0] <= slot - OBS_SLOTS:
+            tape.pop(0)
+        buyers = set()
+        net_buy = 0
+        high = 0
+        for (tslot, is_buy, sol, user, mult_bps) in tape:
+            if is_buy:
+                net_buy += sol
+                if user != curve.creator:
+                    buyers.add(user)
+            else:
+                net_buy -= sol
+            if mult_bps > high:
+                high = mult_bps
+        return len(tape), len(buyers), net_buy, high
+
     # -- batch processing -------------------------------------------------
     def on_batch(self, batch):
         self.slot = batch["slot"]
@@ -193,15 +208,13 @@ class Bot:
                     held = self.held.get(fill["mint"])
                     if held is not None:
                         held.buys += 1
-                        held.invested += int(fill["quote_lamports"])
             elif (order is not None and fill["status"] in ("rejected", "failed")):
                 # A rejected SELL paid nothing and changed nothing: clear
                 # the exiting flag so the position is decided again next
                 # batch instead of stranding its slot. A rejected BUY is
                 # different: the coin already proved too volatile to enter
-                # cleanly, so it stays burned (entries is not refunded) --
-                # retrying a surging coin until it fills is how the
-                # latency tax gets paid.
+                # cleanly, so it stays burned -- retrying a stampede coin
+                # until it fills is how the latency tax gets paid.
                 if order["side"] == "sell":
                     held = self.held.get(fill["mint"])
                     if held is not None:
@@ -249,17 +262,16 @@ class Bot:
                 curve.vt = int(event["virtual_token_reserves"])
                 curve.rq = int(event["real_quote_reserves"])
                 curve.rt = int(event["real_token_reserves"])
-                curve.trades += 1
-                curve.last_buy = event["is_buy"]
+                curve.last_trade_slot = event["slot"]
                 sol = int(event["sol_amount"])
+                mult_bps = (curve.vq * curve.vt0 * 10_000
+                            // (curve.vt * curve.vq0)) if curve.vt > 0 else 0
+                curve.tape.append((event["slot"], event["is_buy"], sol,
+                                   event["user"], mult_bps))
                 if event["is_buy"]:
-                    curve.bought += sol
-                    if event["user"] != curve.creator:
-                        curve.buyers.add(event["user"])
+                    pass
                 elif event["user"] == curve.creator:
                     curve.dev_sold = True
-                else:
-                    curve.sold_by_others += sol
                 if mint not in seen_traded:
                     seen_traded.add(mint)
                     traded.append(mint)
@@ -272,8 +284,9 @@ class Bot:
         orders = []
         cap = self.caps["max_orders_per_batch"]
 
-        # 1. Exits first: staged take-profit / trailing stop / hard stop /
-        #    time limit / creator sold while held.
+        # 1. Elite exits: only the death rule -- sell a position whose
+        #    curve has not traded for DEATH_SLOTS. No TP, no stop: a
+        #    completer pays 14.7x and must not be sold early.
         for mint in list(self.held):
             if len(orders) >= cap:
                 break
@@ -288,34 +301,9 @@ class Bot:
                 continue
             if self.has_pending(mint, "sell"):
                 continue
-            tokens, cost = pos
-            value = sell_value_lamports(tokens, curve.vq, curve.vt) - self.tx_fee
-            # Basis follows adds: quote spent plus one tx fee per buy fill.
-            basis = cost + self.tx_fee * max(1, held.buys)
-            held.basis = basis
-            if value > held.peak_value:
-                held.peak_value = value
-            trigger = None
-            if value * 10_000 >= basis * (10_000 + TP_BPS):
-                trigger = "TP"
-            elif (held.peak_value * 10_000 >= basis * (10_000 + TRAIL_ARM_BPS)
-                    and value * 10_000 < held.peak_value * (10_000 - TRAIL_BPS)):
-                trigger = "TRAIL"
-            elif value * 10_000 <= basis * (10_000 - STOP_BPS):
-                trigger = "SL"
-            elif (self.slot - held.opened_slot >= MAX_HOLD_SLOTS
-                    and value * 10_000 < basis * (10_000 + HOLD_IF_UP_BPS)):
-                trigger = "TO"
-            elif curve.dev_sold:
-                trigger = "DEV"
-            if trigger is None:
+            if self.slot - curve.last_trade_slot < DEATH_SLOTS:
                 continue
-            # Take-profit, trailing and time-limit exits wait for a buy
-            # tick: the fill lands 2 slots later, so selling into a rising
-            # tick is worth more than selling into a falling one. A stop
-            # loss or a creator sell exits at once, whatever the tick.
-            if trigger in ("TP", "TRAIL", "TO") and not curve.last_buy:
-                continue
+            tokens, _cost = pos
             held.exiting = True
             orders.append({"side": "sell", "mint": mint,
                            "token_amount": str(tokens),
@@ -341,8 +329,8 @@ class Bot:
                            "max_slippage_bps": SELL_SLIPPAGE_BPS})
             self.probes[mint] = True
 
-        # 3. Entries: early, small, only on fresh curves that still look
-        #    like their create price, with real buyers behind them.
+        # 3. Elite entries: only a proven stampede, observed for a full
+        #    window, with the tape to back it.
         free = self.free_cash()
         for mint in traded:
             if len(orders) >= cap:
@@ -350,43 +338,37 @@ class Bot:
             curve = self.curves.get(mint)
             if curve is None or curve.complete or curve.done:
                 continue
-            if curve.entries >= 1:
+            if curve.decided:
                 continue
             if mint in self.held or mint in self.probes:
                 continue
             if self.has_pending(mint, "buy"):
                 continue
             age = self.slot - curve.created_slot
-            if age > MAX_AGE_SLOTS:
-                curve.done = True
+            if age < OBS_SLOTS:
                 continue
             if self.committed_count() >= self.caps["max_open_positions"]:
                 break
-            if len(self.held) >= MAX_MAIN_POSITIONS:
+            if len(self.held) >= MAX_ELITE_POSITIONS:
                 break
-            if curve.rq < MIN_REAL_SOL or curve.rq > MAX_REAL_SOL:
+            if curve.rq < MIN_REAL_SOL:
                 continue
             if curve.dev_sold:
-                curve.done = True
+                curve.decided = True
                 continue
-            if curve.trades < MIN_TRADES or len(curve.buyers) < MIN_BUYERS:
+            # Window stats over the last OBS_SLOTS of tape.
+            n_trades, n_buyers, net_buy, high_bps = self.window_stats(curve)
+            if n_trades < MIN_TRADES_W or n_buyers < MIN_BUYERS_W:
                 continue
-            if curve.bought > 0 and curve.sold_by_others * 2 > curve.bought:
+            if net_buy < MIN_NET_BUY:
                 continue
-            # Enter on a sell tick only: the buy fills 2 slots later, so
-            # buying while the tape ticks down means the fill is likely to
-            # land at or below the decision price instead of above it.
-            if curve.last_buy:
+            # Live price >= 2.5x create, cross-multiplied in integers.
+            live_bps = (curve.vq * curve.vt0 * 10_000
+                        // (curve.vt * curve.vq0)) if curve.vt > 0 else 0
+            if live_bps < MIN_MULT_BPS:
                 continue
-            # Price still near create: vq/vt <= 1.25 * vq0/vt0,
-            # cross-multiplied in integers (no float division).
-            if (curve.vq * curve.vt0 * 10_000
-                    > curve.vt * curve.vq0 * (10_000 + MAX_RUNUP_BPS)):
-                continue
-            # ... but it must already have run up at least 15%: the coin
-            # has to prove demand before we pay the latency tax on it.
-            if (curve.vq * curve.vt0 * 10_000
-                    < curve.vt * curve.vq0 * (10_000 + MIN_RUNUP_BPS)):
+            # Pullback guard: live price within 30% of the window high.
+            if live_bps * 10_000 < high_bps * (10_000 - MAX_PULLBACK_BPS):
                 continue
             amount = min(STAKE_LAMPORTS, self.max_buy(curve))
             if amount < MIN_BUY_LAMPORTS:
@@ -396,11 +378,8 @@ class Bot:
             orders.append({"side": "buy", "mint": mint,
                            "quote_lamports": str(amount),
                            "max_slippage_bps": BUY_SLIPPAGE_BPS})
-            curve.entries += 1
-            held0 = Held(self.slot, 0)
-            held0.last_vq = curve.vq
-            held0.last_vt = curve.vt
-            self.held[mint] = held0
+            curve.decided = True
+            self.held[mint] = Held(self.slot, 0)
             free -= amount + self.tx_fee
 
         # 4. Probe buys: only when the traded-coin count lags its pace.
@@ -426,7 +405,7 @@ class Bot:
                     curve = self.curves.get(mint)
                     if curve is None or curve.complete:
                         continue
-                    if curve.rq < MIN_REAL_SOL + MIN_REAL_SOL // 2:
+                    if curve.rq < PROBE_MIN_REAL_SOL:
                         continue
                     if free < PROBE_LAMPORTS + 2 * self.tx_fee:
                         break
